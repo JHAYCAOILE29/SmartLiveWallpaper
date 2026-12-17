@@ -1,0 +1,61 @@
+# .NET build outputs
+bin/
+obj/
+publish/
+out/
+build/
+artifacts/
+
+# IDE and editor files
+.vs/
+.vscode/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Installers and compiled binaries
+Distribution/*.exe
+*.exe
+*.dll
+*.pdb
+*.msi
+*.msix
+*.appx
+*.zip
+
+# Local wallpapers and imported media
+wallpapers/
+Wallpapers/
+**/wallpapers/
+**/Wallpapers/
+*.mp4
+*.webm
+*.mkv
+*.avi
+*.mov
+
+# Local settings, logs, and temporary files
+settings.json
+user_settings.json
+config.json
+appsettings.Local.json
+appsettings.*.Local.json
+*.log
+*.tmp
+*.temp
+*.bak
+*.old
+Thumbs.db
+Desktop.ini
+
+# Credentials and environment-specific configuration
+.env
+.env.*
+!.env.example
+secrets.*
+credentials.*
+*.pfx
+*.p12
+*.key
+*.pem
