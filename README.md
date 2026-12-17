@@ -83,3 +83,7 @@ To enable automatic startup during deployment, add `-EnableStartup`; use `-NoLau
 ## Developer
 
 Created by **Andrie James Caoile**.
+
+## License
+
+This project is licensed under the [Apache License 2.0](LICENSE).
