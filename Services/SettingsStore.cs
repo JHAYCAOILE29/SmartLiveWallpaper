@@ -194,14 +194,12 @@ public static class SettingsStore
             if (key == null) return;
 
             var existing = key.GetValue(RunValueName)?.ToString();
-            if (settings.RunAtStartup)
-            {
-                var desired = $"\"{GetTargetStartupExePath()}\" --silent";
-                if (!string.Equals(existing, desired, StringComparison.OrdinalIgnoreCase))
-                {
-                    key.SetValue(RunValueName, desired);
-                }
-            }
+            var desired = $"\"{GetTargetStartupExePath()}\" --silent";
+            // Setup can register startup before the first settings file exists.
+            if (string.Equals(existing, desired, StringComparison.OrdinalIgnoreCase))
+                settings.RunAtStartup = true;
+            else if (settings.RunAtStartup)
+                key.SetValue(RunValueName, desired);
         }
         catch (Exception ex)
         {

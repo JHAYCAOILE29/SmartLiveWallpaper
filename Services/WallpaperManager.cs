@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -40,11 +41,14 @@ public static class WallpaperManager
                 key.SetValue("TileWallpaper", tile);
             }
 
-            return NativeMethods.SetDeskWallpaper(
+            bool applied = NativeMethods.SetDeskWallpaper(
                 NativeMethods.SPI_SETDESKWALLPAPER,
                 0,
                 imagePath,
                 NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
+            if (!applied)
+                SettingsStore.Log($"SPI_SETDESKWALLPAPER failed: Win32 {Marshal.GetLastWin32Error()}.");
+            return applied;
         }
         catch (Exception ex)
         {
@@ -53,7 +57,7 @@ public static class WallpaperManager
         }
     }
 
-    public static void RestoreOriginalWallpaper(AppSettings settings)
+    public static bool RestoreOriginalWallpaper(AppSettings settings)
     {
         try
         {
@@ -66,97 +70,126 @@ public static class WallpaperManager
 
             if (!string.IsNullOrWhiteSpace(settings.OriginalWallpaperPath) && File.Exists(settings.OriginalWallpaperPath))
             {
-                NativeMethods.SetDeskWallpaper(
+                if (NativeMethods.SetDeskWallpaper(
                     NativeMethods.SPI_SETDESKWALLPAPER,
                     0,
                     settings.OriginalWallpaperPath,
-                    NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
+                    NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE))
+                    return true;
+                SettingsStore.Log($"RestoreOriginalWallpaper failed: Win32 {Marshal.GetLastWin32Error()}.");
             }
         }
         catch (Exception ex)
         {
             SettingsStore.Log($"RestoreOriginalWallpaper failed: {ex.Message}");
         }
+        return false;
     }
 
     /// <summary>
-    /// Resolves the desktop WorkerW window behind desktop icons across Windows 10 and Windows 11 (including 24H2/25H2).
+    /// A raised desktop needs a layered sibling of the shell's wallpaper, not a child of it.
+    /// On the classic desktop the WorkerW behind the icons is itself the playback parent.
     /// </summary>
-    public static IntPtr FindDesktopWorkerWindow()
+    internal static (IntPtr Parent, IntPtr IconView) FindDesktopHost()
     {
         IntPtr progman = NativeMethods.FindWindow("Progman", null);
         if (progman == IntPtr.Zero)
-            return IntPtr.Zero;
+            return default; // Explorer may still be restarting.
 
-        // 0x052C with (0xD, 0x1) prompts Explorer to create the desktop WorkerW layer on Windows 10 and 11 24H2+.
-        NativeMethods.SendMessageTimeout(
-            progman,
-            0x052C,
-            new IntPtr(0xD),
-            new IntPtr(0x1),
-            NativeMethods.SMTO_NORMAL,
-            1000,
-            out _);
-
-        IntPtr workerW = IntPtr.Zero;
-
-        // Case A: Classic Windows 10 / Windows 11 <= 23H2 (top-level WorkerW sibling after SHELLDLL_DefView host).
-        NativeMethods.EnumWindows((hwnd, _) =>
+        NativeMethods.GetWindowThreadProcessId(progman, out uint explorerPid);
+        bool raised = (NativeMethods.GetWindowLong(progman, NativeMethods.GWL_EXSTYLE) &
+                       NativeMethods.WS_EX_NOREDIRECTIONBITMAP) != 0;
+        foreach (bool classicMessage in new[] { false, true })
         {
-            IntPtr shellView = NativeMethods.FindWindowEx(hwnd, IntPtr.Zero, "SHELLDLL_DefView", null);
-            if (shellView != IntPtr.Zero)
+            // Ask Explorer to separate the icon and background surfaces.
+            if (NativeMethods.SendMessageTimeout(progman, 0x052C,
+                classicMessage ? IntPtr.Zero : new IntPtr(0xD),
+                classicMessage ? IntPtr.Zero : new IntPtr(1),
+                NativeMethods.SMTO_ABORTIFHUNG, 1000, out _) == IntPtr.Zero)
             {
-                workerW = NativeMethods.FindWindowEx(IntPtr.Zero, hwnd, "WorkerW", null);
-                if (workerW != IntPtr.Zero)
-                    return false;
+                SettingsStore.Log($"Explorer 0x052C failed or timed out: Win32 {Marshal.GetLastWin32Error()}.");
+                continue;
             }
-            return true;
-        }, IntPtr.Zero);
 
-        if (workerW != IntPtr.Zero)
-            return workerW;
-
-        // Retry with classic (0, 0) wParam/lParam if first call didn't spawn WorkerW.
-        NativeMethods.SendMessageTimeout(
-            progman,
-            0x052C,
-            IntPtr.Zero,
-            IntPtr.Zero,
-            NativeMethods.SMTO_NORMAL,
-            1000,
-            out _);
-
-        // Case B: Windows 11 24H2+ / 26100+ raised desktop (WorkerW is created as a child of Progman behind SHELLDLL_DefView).
-        IntPtr progmanShellView = NativeMethods.FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
-        if (progmanShellView != IntPtr.Zero)
-        {
-            IntPtr childWorker = NativeMethods.FindWindowEx(progman, IntPtr.Zero, "WorkerW", null);
-            if (childWorker != IntPtr.Zero)
+            LogDesktopHierarchy($"raised={raised}, classicMessage={classicMessage}", progman);
+            IntPtr icons = NativeMethods.FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (icons != IntPtr.Zero)
             {
-                NativeMethods.ShowWindow(childWorker, NativeMethods.SW_SHOWNOACTIVATE);
-                NativeMethods.SetWindowPos(
-                    childWorker,
-                    progmanShellView,
-                    0, 0, 0, 0,
-                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
-                return childWorker;
+                IntPtr background = NativeMethods.FindWindowEx(progman, icons, "WorkerW", null);
+                if (IsUsableWorkerHost(background))
+                    return raised ? (progman, icons) : (background, IntPtr.Zero);
+            }
+
+            if (!raised)
+            {
+                IntPtr worker = FindWorkerWAfterShellView(explorerPid);
+                if (worker != IntPtr.Zero)
+                    return (worker, IntPtr.Zero);
             }
         }
+        return default;
+    }
 
-        // Last-chance top-level re-check after (0,0) message.
+    private static IntPtr FindWorkerWAfterShellView(uint explorerPid)
+    {
+        IntPtr workerW = IntPtr.Zero;
         NativeMethods.EnumWindows((hwnd, _) =>
         {
             IntPtr shellView = NativeMethods.FindWindowEx(hwnd, IntPtr.Zero, "SHELLDLL_DefView", null);
             if (shellView != IntPtr.Zero)
             {
-                workerW = NativeMethods.FindWindowEx(IntPtr.Zero, hwnd, "WorkerW", null);
-                if (workerW != IntPtr.Zero)
-                    return false;
+                IntPtr after = hwnd;
+                while (true)
+                {
+                    IntPtr candidate = NativeMethods.FindWindowEx(IntPtr.Zero, after, "WorkerW", null);
+                    if (candidate == IntPtr.Zero)
+                        break;
+
+                    NativeMethods.GetWindowThreadProcessId(candidate, out uint pid);
+                    if (pid == explorerPid && IsUsableWorkerHost(candidate))
+                    {
+                        workerW = candidate;
+                        return false;
+                    }
+
+                    after = candidate;
+                }
             }
             return true;
         }, IntPtr.Zero);
-
         return workerW;
+    }
+
+    private static bool IsUsableWorkerHost(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(hwnd))
+            return false;
+
+        if (!NativeMethods.GetWindowRect(hwnd, out var rect))
+            return false;
+
+        return (rect.Right - rect.Left) >= 100 && (rect.Bottom - rect.Top) >= 100;
+    }
+
+    private static void LogDesktopHierarchy(string phase, IntPtr progman)
+    {
+        try
+        {
+            if (progman != IntPtr.Zero)
+            {
+                NativeMethods.GetWindowRect(progman, out var pr);
+                IntPtr pShell = NativeMethods.FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+                IntPtr pWorker = NativeMethods.FindWindowEx(progman, IntPtr.Zero, "WorkerW", null);
+                SettingsStore.Log(
+                    $"DesktopDiag[{phase}] Progman=0x{progman.ToInt64():X} vis={NativeMethods.IsWindowVisible(progman)} " +
+                    $"rect=({pr.Left},{pr.Top},{pr.Right},{pr.Bottom}) childShell=0x{pShell.ToInt64():X} childWorker=0x{pWorker.ToInt64():X}");
+            }
+            else
+            {
+                SettingsStore.Log($"DesktopDiag[{phase}] Progman=0x0");
+            }
+        }
+        catch { }
     }
 
     /// <summary>

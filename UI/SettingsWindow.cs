@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Windows;
@@ -92,14 +93,17 @@ internal static class UiTheme
 /// </summary>
 public sealed class SettingsWindow : Window
 {
-    private readonly AppSettings _settings;
-    private readonly Action _onSettingsChanged;
-    private readonly Action _onAudioChanged;
-    private readonly Action _onScaleChanged;
-    private readonly Action _onRestoreOriginal;
+    public sealed record ApplyChangesResult(bool Succeeded, bool AwaitingPlayback, string? Error);
+
+    private AppSettings _settings;
+    private AppSettings _appliedSettings;
+    private readonly Func<AppSettings, bool, ApplyChangesResult> _onApplyChanges;
 
     private readonly Border _statusBadge;
     private readonly TextBlock _statusText;
+    private readonly TextBlock _changesIndicator;
+    private readonly Button _applyChangesButton;
+    private readonly Button _cancelChangesButton;
     private readonly MediaElement _previewMedia;
     private readonly Image _previewImage;
     private readonly TextBlock _previewEmptyText;
@@ -117,25 +121,22 @@ public sealed class SettingsWindow : Window
     private readonly ListBox _gamesList;
     private readonly TextBox _newGameBox;
 
-    private readonly System.Windows.Threading.DispatcherTimer _audioDebounce;
+    private readonly HashSet<string> _pendingMediaFiles = new(StringComparer.OrdinalIgnoreCase);
     private bool _suppressEvents;
     private bool _previewActive;
     private bool _isPausedOrGaming;
+    private bool _restoreOriginalOnApply;
+    private bool _awaitingApply;
     private string _loadedPreviewVideo = string.Empty;
 
     public SettingsWindow(
         AppSettings settings,
         ImageSource? windowIcon,
-        Action onSettingsChanged,
-        Action onAudioChanged,
-        Action onScaleChanged,
-        Action onRestoreOriginal)
+        Func<AppSettings, bool, ApplyChangesResult> onApplyChanges)
     {
-        _settings = settings;
-        _onSettingsChanged = onSettingsChanged;
-        _onAudioChanged = onAudioChanged;
-        _onScaleChanged = onScaleChanged;
-        _onRestoreOriginal = onRestoreOriginal;
+        _appliedSettings = settings.Clone();
+        _settings = _appliedSettings.Clone();
+        _onApplyChanges = onApplyChanges;
 
         Title = "SmartLiveWallpaper";
         Width = 920;
@@ -159,17 +160,6 @@ public sealed class SettingsWindow : Window
                 Hide();
                 WindowState = WindowState.Normal;
             }
-        };
-
-        _audioDebounce = new System.Windows.Threading.DispatcherTimer
-        {
-            Interval = TimeSpan.FromMilliseconds(120)
-        };
-        _audioDebounce.Tick += (_, _) =>
-        {
-            _audioDebounce.Stop();
-            SettingsStore.Save(_settings);
-            _onAudioChanged();
         };
 
         var outer = new Grid { Margin = new Thickness(22, 18, 22, 18) };
@@ -311,9 +301,7 @@ public sealed class SettingsWindow : Window
             if (_scaleCombo.SelectedItem is WallpaperScaleMode mode)
             {
                 _settings.ScaleMode = mode;
-                SettingsStore.Save(_settings);
-                RefreshPreview();
-                _onScaleChanged();
+                RefreshSettingsControls();
             }
         };
         scalePanel.Children.Add(_scaleCombo);
@@ -389,8 +377,7 @@ public sealed class SettingsWindow : Window
         _audioCheck = CreateCheckBox("Enable live wallpaper sound", v =>
         {
             _settings.AudioEnabled = v;
-            SettingsStore.Save(_settings);
-            _onAudioChanged();
+            UpdatePendingChanges();
         });
         audioStack.Children.Add(_audioCheck);
 
@@ -414,8 +401,7 @@ public sealed class SettingsWindow : Window
             if (_suppressEvents) return;
             _settings.Volume = (int)_volumeSlider.Value;
             _volumeLabel.Text = $"Volume: {_settings.Volume}%";
-            _audioDebounce.Stop();
-            _audioDebounce.Start();
+            UpdatePendingChanges();
         };
         audioStack.Children.Add(_volumeSlider);
 
@@ -430,20 +416,17 @@ public sealed class SettingsWindow : Window
         _enabledCheck = CreateCheckBox("Enable live wallpaper", v =>
         {
             _settings.Enabled = v;
-            SettingsStore.Save(_settings);
-            _onSettingsChanged();
+            UpdatePendingChanges();
         });
         _gamingCheck = CreateCheckBox("Gaming mode (kill video worker & switch to static)", v =>
         {
             _settings.GamingModeEnabled = v;
-            SettingsStore.Save(_settings);
-            _onSettingsChanged();
+            UpdatePendingChanges();
         });
         _batteryCheck = CreateCheckBox("Battery saver (switch to static when unplugged)", v =>
         {
             _settings.BatterySaverEnabled = v;
-            SettingsStore.Save(_settings);
-            _onSettingsChanged();
+            UpdatePendingChanges();
         });
         _startupCheck = CreateCheckBox("Start silently in hidden tray when signing into Windows", v =>
         {
@@ -465,17 +448,8 @@ public sealed class SettingsWindow : Window
                 }
             }
 
-            try
-            {
-                SettingsStore.SetStartupEnabled(_settings, v);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, $"Could not update startup setting: {ex.Message}", "SmartLiveWallpaper", MessageBoxButton.OK, MessageBoxImage.Error);
-                _suppressEvents = true;
-                _startupCheck!.IsChecked = _settings.RunAtStartup;
-                _suppressEvents = false;
-            }
+            _settings.RunAtStartup = v;
+            UpdatePendingChanges();
         });
 
         autoStack.Children.Add(_enabledCheck);
@@ -556,18 +530,21 @@ public sealed class SettingsWindow : Window
         outer.Children.Add(scroll);
 
         // Footer
-        var footer = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+        var footer = new DockPanel { Margin = new Thickness(0, 10, 0, 0), LastChildFill = false };
         var restoreBtn = UiTheme.CreateButton("Restore Original Wallpaper");
         restoreBtn.Click += (_, _) =>
         {
-            _onRestoreOriginal();
-            SyncFromSettings();
+            _settings.Enabled = false;
+            _restoreOriginalOnApply = true;
+            RefreshSettingsControls();
         };
         footer.Children.Add(restoreBtn);
 
         var trayHint = new TextBlock
         {
             Text = "Runs silently in Windows hidden tray icons (not on taskbar).",
+            Width = 165,
+            TextWrapping = TextWrapping.Wrap,
             Foreground = UiTheme.Brush("#7F8CA1"),
             FontSize = 11.5,
             VerticalAlignment = VerticalAlignment.Center,
@@ -575,10 +552,33 @@ public sealed class SettingsWindow : Window
         };
         footer.Children.Add(trayHint);
 
-        var hideBtn = UiTheme.CreateButton("Hide to Tray", primary: true);
-        DockPanel.SetDock(hideBtn, Dock.Right);
-        hideBtn.Click += (_, _) => Close();
-        footer.Children.Add(hideBtn);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        _changesIndicator = new TextBlock
+        {
+            Text = "All changes applied",
+            Foreground = UiTheme.Brush("#7F8CA1"),
+            FontSize = 11.5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 10, 0)
+        };
+        actions.Children.Add(_changesIndicator);
+
+        _cancelChangesButton = UiTheme.CreateButton("Cancel Changes");
+        _cancelChangesButton.Margin = new Thickness(0, 0, 8, 0);
+        _cancelChangesButton.Click += (_, _) => CancelPendingChanges();
+        actions.Children.Add(_cancelChangesButton);
+
+        _applyChangesButton = UiTheme.CreateButton("Apply Changes", primary: true);
+        _applyChangesButton.Click += (_, _) => ApplyPendingChanges();
+        actions.Children.Add(_applyChangesButton);
+
+        var hideBtn = UiTheme.CreateButton("Hide to Tray");
+        hideBtn.Margin = new Thickness(8, 0, 0, 0);
+        hideBtn.Click += (_, _) => Hide();
+        actions.Children.Add(hideBtn);
+
+        DockPanel.SetDock(actions, Dock.Right);
+        footer.Children.Add(actions);
 
         Grid.SetRow(footer, 2);
         outer.Children.Add(footer);
@@ -591,8 +591,7 @@ public sealed class SettingsWindow : Window
         {
             if (IsVisible)
             {
-                SyncFromSettings();
-                ResumePreviewIfVisible();
+                RefreshSettingsControls();
             }
             else
             {
@@ -601,16 +600,12 @@ public sealed class SettingsWindow : Window
         };
         Closed += (_, _) =>
         {
-            if (_audioDebounce.IsEnabled)
-            {
-                _audioDebounce.Stop();
-                SettingsStore.Save(_settings);
-                _onAudioChanged();
-            }
             StopPreview();
+            if (!_awaitingApply)
+                DiscardPendingMediaFiles(_appliedSettings);
         };
 
-        SyncFromSettings();
+        RefreshSettingsControls();
     }
 
     private CheckBox CreateCheckBox(string text, Action<bool> onChanged)
@@ -659,7 +654,37 @@ public sealed class SettingsWindow : Window
         }
     }
 
-    public void SyncFromSettings()
+    public void SyncFromSettings(AppSettings? appliedSettings = null)
+    {
+        if (appliedSettings != null)
+        {
+            StopPreview();
+            DiscardPendingMediaFiles(appliedSettings);
+            _appliedSettings = appliedSettings.Clone();
+            _settings = _appliedSettings.Clone();
+            _restoreOriginalOnApply = false;
+            _awaitingApply = false;
+        }
+
+        RefreshSettingsControls();
+    }
+
+    public void ConfirmAppliedChanges()
+    {
+        if (!_awaitingApply)
+            return;
+
+        _awaitingApply = false;
+        CompletePendingMediaFiles();
+        UpdatePendingChanges();
+    }
+
+    public void ReportApplyFailure(string message)
+    {
+        MessageBox.Show(this, message, "SmartLiveWallpaper", MessageBoxButton.OK, MessageBoxImage.Error);
+    }
+
+    private void RefreshSettingsControls()
     {
         _suppressEvents = true;
         try
@@ -694,6 +719,111 @@ public sealed class SettingsWindow : Window
         }
 
         RefreshPreview();
+        UpdatePendingChanges();
+    }
+
+    private void ApplyPendingChanges()
+    {
+        if (_awaitingApply || !HasPendingChanges())
+            return;
+
+        _applyChangesButton.IsEnabled = false;
+        ApplyChangesResult result;
+        try
+        {
+            result = _onApplyChanges(_settings.Clone(), _restoreOriginalOnApply);
+        }
+        catch (Exception ex)
+        {
+            result = new ApplyChangesResult(false, false, ex.Message);
+        }
+
+        if (!result.Succeeded)
+        {
+            MessageBox.Show(
+                this,
+                $"Could not apply changes. Your previous configuration is still active.\n\n{result.Error}",
+                "SmartLiveWallpaper",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+            UpdatePendingChanges();
+            return;
+        }
+
+        _appliedSettings = _settings.Clone();
+        _restoreOriginalOnApply = false;
+        _awaitingApply = result.AwaitingPlayback;
+        if (!_awaitingApply)
+            CompletePendingMediaFiles();
+        UpdatePendingChanges();
+    }
+
+    private void CancelPendingChanges()
+    {
+        if (_awaitingApply)
+            return;
+
+        StopPreview();
+        DiscardPendingMediaFiles(_appliedSettings);
+        _settings = _appliedSettings.Clone();
+        _restoreOriginalOnApply = false;
+        RefreshSettingsControls();
+    }
+
+    private void UpdatePendingChanges()
+    {
+        bool pending = HasPendingChanges();
+        _changesIndicator.Text = _awaitingApply
+            ? "Applying changes…"
+            : pending ? "Unapplied changes" : "All changes applied";
+        _changesIndicator.Foreground = _awaitingApply || pending
+            ? UiTheme.Brush("#FCD34D")
+            : UiTheme.Brush("#7F8CA1");
+        _cancelChangesButton.IsEnabled = pending && !_awaitingApply;
+        _applyChangesButton.IsEnabled = pending && !_awaitingApply;
+    }
+
+    private bool HasPendingChanges() =>
+        _restoreOriginalOnApply ||
+        _settings.Enabled != _appliedSettings.Enabled ||
+        !string.Equals(_settings.VideoPath, _appliedSettings.VideoPath, StringComparison.OrdinalIgnoreCase) ||
+        !string.Equals(_settings.StaticImagePath, _appliedSettings.StaticImagePath, StringComparison.OrdinalIgnoreCase) ||
+        !string.Equals(_settings.StaticSource, _appliedSettings.StaticSource, StringComparison.OrdinalIgnoreCase) ||
+        _settings.ScaleMode != _appliedSettings.ScaleMode ||
+        _settings.AudioEnabled != _appliedSettings.AudioEnabled ||
+        _settings.Volume != _appliedSettings.Volume ||
+        _settings.GamingModeEnabled != _appliedSettings.GamingModeEnabled ||
+        _settings.BatterySaverEnabled != _appliedSettings.BatterySaverEnabled ||
+        _settings.RunAtStartup != _appliedSettings.RunAtStartup ||
+        !_settings.GameExecutables.SequenceEqual(_appliedSettings.GameExecutables, StringComparer.OrdinalIgnoreCase);
+
+    private void CompletePendingMediaFiles()
+    {
+        foreach (string path in _pendingMediaFiles)
+        {
+            if (!IsUsedBySettings(path, _settings))
+                SettingsStore.CleanupSupersededFile(path);
+        }
+        _pendingMediaFiles.Clear();
+    }
+
+    private void DiscardPendingMediaFiles(AppSettings keep)
+    {
+        foreach (string path in _pendingMediaFiles)
+        {
+            if (!IsUsedBySettings(path, keep))
+                SettingsStore.CleanupSupersededFile(path);
+        }
+        _pendingMediaFiles.Clear();
+    }
+
+    private static bool IsUsedBySettings(string path, AppSettings settings) =>
+        string.Equals(path, settings.VideoPath, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(path, settings.StaticImagePath, StringComparison.OrdinalIgnoreCase);
+
+    private void UpdateDraftAfterEdit()
+    {
+        RefreshSettingsControls();
     }
 
     private void LoadStaticThumbnail()
@@ -805,8 +935,8 @@ public sealed class SettingsWindow : Window
             return;
 
         StopPreview();
-        string oldVideo = _settings.VideoPath;
-        _settings.VideoPath = SettingsStore.ImportMedia(dlg.FileName, "video", oldVideo);
+        _settings.VideoPath = SettingsStore.ImportMedia(dlg.FileName, "video");
+        _pendingMediaFiles.Add(_settings.VideoPath);
         _settings.Enabled = true;
 
         // Automatically extract static fallback image if none is set or previous static was auto-extracted.
@@ -814,17 +944,16 @@ public sealed class SettingsWindow : Window
             !File.Exists(_settings.StaticImagePath) ||
             string.Equals(_settings.StaticSource, "auto", StringComparison.OrdinalIgnoreCase))
         {
-            var extracted = WallpaperManager.ExtractAutomaticFrame(_settings.VideoPath, _settings.StaticImagePath);
+            var extracted = WallpaperManager.ExtractAutomaticFrame(_settings.VideoPath);
             if (!string.IsNullOrEmpty(extracted))
             {
                 _settings.StaticImagePath = extracted;
                 _settings.StaticSource = "auto";
+                _pendingMediaFiles.Add(extracted);
             }
         }
 
-        SettingsStore.Save(_settings);
-        SyncFromSettings();
-        _onSettingsChanged();
+        UpdateDraftAfterEdit();
     }
 
     private void ChooseStaticImage()
@@ -837,12 +966,10 @@ public sealed class SettingsWindow : Window
         if (dlg.ShowDialog(this) != true)
             return;
 
-        string oldStatic = _settings.StaticImagePath;
-        _settings.StaticImagePath = SettingsStore.ImportMedia(dlg.FileName, "static", oldStatic);
+        _settings.StaticImagePath = SettingsStore.ImportMedia(dlg.FileName, "static");
+        _pendingMediaFiles.Add(_settings.StaticImagePath);
         _settings.StaticSource = "custom";
-        SettingsStore.Save(_settings);
-        SyncFromSettings();
-        _onSettingsChanged();
+        UpdateDraftAfterEdit();
     }
 
     private void OpenFramePicker()
@@ -857,12 +984,10 @@ public sealed class SettingsWindow : Window
         var picker = new FramePickerWindow(_settings.VideoPath, this);
         if (picker.ShowDialog() == true && !string.IsNullOrEmpty(picker.CapturedImagePath))
         {
-            SettingsStore.CleanupSupersededFile(_settings.StaticImagePath, picker.CapturedImagePath);
             _settings.StaticImagePath = picker.CapturedImagePath;
             _settings.StaticSource = "frame";
-            SettingsStore.Save(_settings);
-            SyncFromSettings();
-            _onSettingsChanged();
+            _pendingMediaFiles.Add(picker.CapturedImagePath);
+            UpdateDraftAfterEdit();
         }
         else
         {
@@ -879,9 +1004,7 @@ public sealed class SettingsWindow : Window
         if (!_settings.GameExecutables.Any(g => string.Equals(g, normalized, StringComparison.OrdinalIgnoreCase)))
         {
             _settings.GameExecutables.Add(normalized);
-            SettingsStore.Save(_settings);
-            SyncFromSettings();
-            _onSettingsChanged();
+            UpdateDraftAfterEdit();
         }
         _newGameBox.Clear();
     }
@@ -901,9 +1024,7 @@ public sealed class SettingsWindow : Window
             !_settings.GameExecutables.Any(g => string.Equals(g, normalized, StringComparison.OrdinalIgnoreCase)))
         {
             _settings.GameExecutables.Add(normalized);
-            SettingsStore.Save(_settings);
-            SyncFromSettings();
-            _onSettingsChanged();
+            UpdateDraftAfterEdit();
         }
     }
 
@@ -913,16 +1034,12 @@ public sealed class SettingsWindow : Window
             return;
 
         _settings.GameExecutables.RemoveAll(g => string.Equals(g, selected, StringComparison.OrdinalIgnoreCase));
-        SettingsStore.Save(_settings);
-        SyncFromSettings();
-        _onSettingsChanged();
+        UpdateDraftAfterEdit();
     }
 
     private void ResetDefaultGames()
     {
         _settings.GameExecutables = new(AppSettings.DefaultGames);
-        SettingsStore.Save(_settings);
-        SyncFromSettings();
-        _onSettingsChanged();
+        UpdateDraftAfterEdit();
     }
 }

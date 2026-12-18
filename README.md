@@ -1,6 +1,8 @@
-# SmartLiveWallpaper
+# SmartLiveWallpaper 1.0.1
 
 SmartLiveWallpaper is a lightweight Windows desktop application that places an MP4 video behind the desktop icons and automatically switches to a static image when gaming or battery-saving mode is active.
+
+Version 1.0.1 fixes invisible video on newer Windows 11 desktops. The player now uses a layered window between Explorer's icons and static background when required. It sizes the wallpaper to the physical desktop and checks playback progress before reporting that the video is active. See the [changelog](CHANGELOG.md) for details.
 
 ## Features
 
@@ -18,19 +20,26 @@ SmartLiveWallpaper is a lightweight Windows desktop application that places an M
 - An interactive Windows desktop session.
 - The installer is self-contained and does not require a separate .NET runtime installation.
 
-## Installation
+## Install or upgrade
 
-1. Download `SmartLiveWallpaper-Setup.exe` from the [latest GitHub Release](https://github.com/JHAYCAOILE29/SmartLiveWallpaper/releases/latest).
-2. Run the installer and follow its prompts. The optional startup task can add SmartLiveWallpaper to Windows sign-in startup.
+1. Obtain `SmartLiveWallpaper-Setup.exe` and its matching `.sha256` file. Local builds place both files in `Distribution`. Published versions are listed under [GitHub Releases](https://github.com/JHAYCAOILE29/SmartLiveWallpaper/releases).
+2. Run Setup as your normal Windows user. Install over the existing version without uninstalling it. The desktop shortcut is selected by default. Existing startup registration is preserved, and new users can opt in during setup.
 3. Launch SmartLiveWallpaper from the Start menu or desktop shortcut, then open Settings from its notification-area icon.
 
-The installer is not code-signed. Windows SmartScreen may show a warning; verify the downloaded file using the SHA-256 checksum published with the release before deciding whether to run it.
+The default installation directory is `%LOCALAPPDATA%\Programs\SmartLiveWallpaper`. Settings, imported media, the original wallpaper backup and `app.log` live separately in `%LOCALAPPDATA%\SmartLiveWallpaper`. The installer contains only the self-contained application, not any user's data.
+
+The installer is unsigned. To check its SHA-256 in PowerShell, run this in the directory containing both files. The result should be `True`:
+
+```powershell
+$expected = (Get-Content .\SmartLiveWallpaper-Setup.exe.sha256 -Raw).Split(' ')[0]
+(Get-FileHash .\SmartLiveWallpaper-Setup.exe -Algorithm SHA256).Hash -eq $expected
+```
 
 ## Configure wallpapers
 
 Open Settings from the notification-area icon. Choose an MP4 video for live playback and select **Fill**, **Fit**, or **Stretch** to control its scaling. When importing a video, the application can extract a static fallback image automatically. You can instead choose a JPG, JPEG, or PNG image, or use the frame picker to capture a frame from the video.
 
-Enable or disable **Live wallpaper** in Settings to control playback. The configured static image is used when playback is paused by gaming or battery-saving mode.
+Select **Apply Changes** to save the current choices or **Cancel Changes** to return to the last applied settings. If a replacement video fails to start, the app restores the previous configuration. The static image also serves as a fallback during gaming, on battery power, or when playback fails.
 
 ## Audio and volume
 
@@ -46,6 +55,8 @@ With **Gaming mode** enabled, SmartLiveWallpaper detects configured game process
 
 Other default entries include Genshin Impact, Roblox, Grand Theft Auto V, and Counter-Strike 2. Add or remove executable names in Settings to customize detection. The application checks process names; it does not require integration with game launchers.
 
+To pause during the League of Legends lobby as well as matches, add `LeagueClient.exe` under **Registered Game Executables**, keep `League of Legends.exe`, and select **Apply Changes**. Playback can resume once both processes exit.
+
 ## Battery-saving mode
 
 Enable **Battery saver** to switch to the static wallpaper when Windows reports that the device is running on battery power. Live playback can resume when the device is plugged in, provided gaming mode or another pause condition is not active.
@@ -56,21 +67,23 @@ Enable **Start silently in hidden tray when signing into Windows** in Settings, 
 
 ## Build from source
 
-Requirements: Windows 10/11 x64 and the .NET 8 SDK.
+Requirements: Windows 10/11 x64, the .NET 8 SDK, and Inno Setup 6 (tested with 6.7.3) for installer builds.
 
-Build and publish the self-contained Windows x64 application:
-
-```powershell
-dotnet publish .\SmartLiveWallpaper.csproj -c Release -r win-x64 --self-contained true
-```
-
-To deploy the published application to the current Windows user, run:
+Build the self-contained win-x64 Release bundle, compile `installer.iss` and generate the checksum without deploying the application:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\build.ps1
+.\build.ps1 -BuildInstaller
 ```
 
-To enable automatic startup during deployment, add `-EnableStartup`; use `-NoLaunch` to skip launching the application when deployment completes. The Inno Setup configuration is in `installer.iss` and expects published files in `bin\Release\net8.0-windows\win-x64`. The setup executable is generated under `Distribution` when the installer is compiled with Inno Setup.
+The application output is `bin\Release\net8.0-windows\win-x64\SmartLiveWallpaper.exe`. The installer and checksum are `Distribution\SmartLiveWallpaper-Setup.exe` and `Distribution\SmartLiveWallpaper-Setup.exe.sha256`. Use the script so the .NET intermediate launcher cannot be mistaken for the published bundle.
+
+To deploy directly to the current Windows user for development, run:
+
+```powershell
+.\build.ps1
+```
+
+For direct deployment, add `-EnableStartup` to enable sign-in startup or `-NoLaunch` to skip launching the application.
 
 ## Known limitations
 

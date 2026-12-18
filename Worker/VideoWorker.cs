@@ -1,6 +1,6 @@
 using System;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
+using System.IO;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -14,7 +14,7 @@ using SmartLiveWallpaper.Services;
 namespace SmartLiveWallpaper.Worker;
 
 /// <summary>
-/// Isolated video playback worker process. Hosts a MediaElement inside the desktop WorkerW layer
+/// Isolated video playback worker process. Hosts a MediaElement behind the desktop icons
 /// and is terminated completely during gaming or battery saver mode to free all GPU/VRAM/RAM/CPU.
 /// </summary>
 public static class VideoWorker
@@ -35,18 +35,26 @@ public static class VideoWorker
 
         SettingsStore.EnsureIntegratedGpuPreference();
 
-        IntPtr parent = WallpaperManager.FindDesktopWorkerWindow();
-        if (parent == IntPtr.Zero)
+        try
         {
-            SettingsStore.Log("VideoWorker could not locate desktop WorkerW window.");
-            return 2;
+            using var host = new DesktopHost();
+            return Play(app, host, videoPath, controllerPid, soundEnabled, volume, scaleMode);
         }
+        catch (Exception ex)
+        {
+            SettingsStore.Log($"VideoWorker failed: {ex}");
+            WorkerIpc.SendWorkerStatus(controllerPid, Environment.ProcessId, $"ERROR|{ex.Message}");
+            return 6;
+        }
+    }
 
+    private static int Play(Application app, DesktopHost host, string videoPath, int controllerPid,
+        bool soundEnabled, int volume, WallpaperScaleMode scaleMode)
+    {
         using var cts = new CancellationTokenSource();
 
         var media = new MediaElement
         {
-            Source = new Uri(videoPath),
             LoadedBehavior = MediaState.Manual,
             UnloadedBehavior = MediaState.Close,
             IsMuted = !soundEnabled,
@@ -60,6 +68,11 @@ public static class VideoWorker
             Title = "SmartLiveWallpaper.Worker",
             WindowStyle = WindowStyle.None,
             ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Left = 0,
+            Top = 0,
+            Width = Math.Max(1, SystemParameters.VirtualScreenWidth),
+            Height = Math.Max(1, SystemParameters.VirtualScreenHeight),
             ShowInTaskbar = false,
             ShowActivated = false,
             Focusable = false,
@@ -68,47 +81,26 @@ public static class VideoWorker
             Content = media
         };
 
-        IntPtr hwnd = IntPtr.Zero;
+        bool opened = false;
+        bool playing = false;
+        var progress = Stopwatch.StartNew();
+        TimeSpan lastPosition = TimeSpan.Zero;
+
+        void Fail(string message)
+        {
+            if (cts.IsCancellationRequested) return;
+            cts.Cancel();
+            SettingsStore.Log($"VideoWorker: {message}");
+            WorkerIpc.SendWorkerStatus(controllerPid, Environment.ProcessId, $"ERROR|{message}");
+            app.Shutdown(3);
+        }
 
         void ResizeToParent()
         {
-            if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(parent))
-                return;
-
-            if (NativeMethods.GetClientRect(parent, out var rect))
-            {
-                int w = rect.Right - rect.Left;
-                int h = rect.Bottom - rect.Top;
-                if (w > 0 && h > 0)
-                {
-                    NativeMethods.MoveWindow(hwnd, 0, 0, w, h, true);
-                    return;
-                }
-            }
-
-            NativeMethods.MoveWindow(
-                hwnd,
-                0,
-                0,
-                (int)Math.Max(1, SystemParameters.VirtualScreenWidth),
-                (int)Math.Max(1, SystemParameters.VirtualScreenHeight),
-                true);
+            if (cts.IsCancellationRequested) return;
+            try { host.Resize(); }
+            catch (Exception ex) { Fail(ex.Message); }
         }
-
-        window.SourceInitialized += (_, _) =>
-        {
-            hwnd = new WindowInteropHelper(window).Handle;
-            int style = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_STYLE);
-            style = (style & ~NativeMethods.WS_POPUP) | NativeMethods.WS_CHILD;
-            NativeMethods.SetWindowLong(hwnd, NativeMethods.GWL_STYLE, style);
-
-            int exStyle = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
-            exStyle = (exStyle & ~NativeMethods.WS_EX_APPWINDOW) | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE;
-            NativeMethods.SetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE, exStyle);
-
-            NativeMethods.SetParent(hwnd, parent);
-            ResizeToParent();
-        };
 
         media.MediaEnded += (_, _) =>
         {
@@ -116,13 +108,33 @@ public static class VideoWorker
             media.Play();
         };
 
-        media.MediaFailed += (_, e) =>
+        media.MediaOpened += (_, _) =>
         {
-            SettingsStore.Log($"VideoWorker MediaFailed: {e.ErrorException?.Message}");
-            cts.Cancel();
-            app.Shutdown(3);
+            if (!media.HasVideo || media.NaturalVideoWidth <= 0 || media.NaturalVideoHeight <= 0)
+            {
+                Fail("MediaOpened without a decodable video track.");
+                return;
+            }
+
+            opened = true;
+            media.Play();
+            SettingsStore.Log($"MediaOpened: {media.NaturalVideoWidth}x{media.NaturalVideoHeight}, " +
+                $"audio={media.HasAudio}, WPF tier={RenderCapability.Tier >> 16}.");
         };
 
+        window.Loaded += (_, _) =>
+        {
+            if (!host.IsCurrent()) ResizeToParent();
+            if (cts.IsCancellationRequested) return;
+            WorkerIpc.SendWorkerStatus(controllerPid, Environment.ProcessId, "ATTACHED");
+            SettingsStore.Log($"Desktop playback element loaded; opening {Path.GetFileName(videoPath)}.");
+            media.Source = new Uri(videoPath);
+            media.Play();
+        };
+
+        media.MediaFailed += (_, e) => Fail($"MediaFailed: {e.ErrorException?.Message ?? "Unknown media error"}");
+
+        host.Attach(new WindowInteropHelper(window).EnsureHandle());
         void OnDisplayChanged(object? s, EventArgs e) => app.Dispatcher.BeginInvoke(ResizeToParent);
         SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
 
@@ -140,6 +152,7 @@ public static class VideoWorker
                         int vol = int.TryParse(parts[2], out int v) ? Math.Clamp(v, 0, 100) : 30;
                         media.IsMuted = !snd;
                         media.Volume = vol / 100.0;
+                        SettingsStore.Log($"Worker audio: muted={media.IsMuted}, volume={media.Volume:P0}.");
                         break;
 
                     case "SCALE" when parts.Length >= 2:
@@ -161,14 +174,27 @@ public static class VideoWorker
             });
         });
 
-        var watchdog = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
+        var watchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         watchdog.Tick += (_, _) =>
         {
-            if (!NativeMethods.IsWindow(parent))
+            if (!host.IsCurrent()) ResizeToParent();
+            if (cts.IsCancellationRequested) return;
+            if (opened && media.Position != lastPosition)
             {
-                SettingsStore.Log("Desktop WorkerW handle destroyed (Explorer restart?). Exiting worker.");
-                cts.Cancel();
-                app.Shutdown(4);
+                lastPosition = media.Position;
+                progress.Restart();
+                if (!playing)
+                {
+                    playing = true;
+                    watchdog.Interval = TimeSpan.FromSeconds(2.5);
+                    SettingsStore.Log($"Playback advancing at {lastPosition.TotalMilliseconds:F0} ms; " +
+                        $"WPF client={window.ActualWidth:F1}x{window.ActualHeight:F1} DIPs.");
+                    WorkerIpc.SendWorkerStatus(controllerPid, Environment.ProcessId, "PLAYING");
+                }
+            }
+            else if (progress.Elapsed > TimeSpan.FromSeconds(12))
+            {
+                Fail(opened ? "Video playback stopped advancing." : "Video open timed out.");
                 return;
             }
 
@@ -203,8 +229,6 @@ public static class VideoWorker
         };
 
         window.Show();
-        media.Play();
-        app.Run();
-        return Environment.ExitCode;
+        return app.Run();
     }
 }

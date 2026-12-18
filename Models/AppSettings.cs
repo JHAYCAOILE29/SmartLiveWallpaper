@@ -56,6 +56,32 @@ public sealed class AppSettings
     public bool? Startup { get; set; }
     public string? Games { get; set; }
 
+    public AppSettings Clone() => new()
+    {
+        Enabled = Enabled,
+        VideoPath = VideoPath,
+        StaticImagePath = StaticImagePath,
+        StaticSource = StaticSource,
+        ScaleMode = ScaleMode,
+        AudioEnabled = AudioEnabled,
+        Volume = Volume,
+        GamingModeEnabled = GamingModeEnabled,
+        BatterySaverEnabled = BatterySaverEnabled,
+        RunAtStartup = RunAtStartup,
+        GameExecutables = GameExecutables == null ? new List<string>() : new List<string>(GameExecutables),
+        OriginalWallpaperPath = OriginalWallpaperPath,
+        OriginalWallpaperStyle = OriginalWallpaperStyle,
+        OriginalTileWallpaper = OriginalTileWallpaper,
+        Audio = Audio,
+        Video = Video,
+        Image = Image,
+        Original = Original,
+        Battery = Battery,
+        Gaming = Gaming,
+        Startup = Startup,
+        Games = Games
+    };
+
     public void MigrateLegacyIfNeeded()
     {
         if (Audio.HasValue) { AudioEnabled = Audio.Value; Audio = null; }
