@@ -2,6 +2,11 @@
 
 ## 1.0.1
 
+### Video playback update
+
+- Route HEVC/H.265 videos identified by Windows Shell metadata through the Windows Media Engine, while other videos continue using the existing WPF player.
+- Set an explicit normal playback speed for the WPF player and preserve audio, volume, scaling, resize, and playback-status handling for HEVC videos.
+
 ### Desktop playback
 
 - Fixed video playing invisibly behind the Windows 11 desktop. On raised desktops, a native layered window now hosts the WPF player between the icon view and Explorer's wallpaper. Classic desktops retain the WorkerW path.

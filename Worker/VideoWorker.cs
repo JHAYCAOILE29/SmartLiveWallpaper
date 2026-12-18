@@ -57,6 +57,7 @@ public static class VideoWorker
         {
             LoadedBehavior = MediaState.Manual,
             UnloadedBehavior = MediaState.Close,
+            SpeedRatio = 1.0,
             IsMuted = !soundEnabled,
             Volume = volume / 100.0,
             Stretch = WallpaperManager.ToWpfStretch(scaleMode),
@@ -95,10 +96,17 @@ public static class VideoWorker
             app.Shutdown(3);
         }
 
+        using var hevc = HevcPlayback.IsHevc(videoPath) ? new HevcPlayback(() => opened = true, Fail) : null;
+        var handle = new WindowInteropHelper(window).EnsureHandle();
+
         void ResizeToParent()
         {
             if (cts.IsCancellationRequested) return;
-            try { host.Resize(); }
+            try
+            {
+                host.Resize();
+                hevc?.Resize(handle, scaleMode);
+            }
             catch (Exception ex) { Fail(ex.Message); }
         }
 
@@ -117,7 +125,6 @@ public static class VideoWorker
             }
 
             opened = true;
-            media.Play();
             SettingsStore.Log($"MediaOpened: {media.NaturalVideoWidth}x{media.NaturalVideoHeight}, " +
                 $"audio={media.HasAudio}, WPF tier={RenderCapability.Tier >> 16}.");
         };
@@ -128,13 +135,19 @@ public static class VideoWorker
             if (cts.IsCancellationRequested) return;
             WorkerIpc.SendWorkerStatus(controllerPid, Environment.ProcessId, "ATTACHED");
             SettingsStore.Log($"Desktop playback element loaded; opening {Path.GetFileName(videoPath)}.");
+            if (hevc != null)
+            {
+                try { hevc.Start(handle, videoPath, scaleMode, soundEnabled, volume); }
+                catch (Exception ex) { Fail(ex.Message); }
+                return;
+            }
             media.Source = new Uri(videoPath);
             media.Play();
         };
 
         media.MediaFailed += (_, e) => Fail($"MediaFailed: {e.ErrorException?.Message ?? "Unknown media error"}");
 
-        host.Attach(new WindowInteropHelper(window).EnsureHandle());
+        host.Attach(handle);
         void OnDisplayChanged(object? s, EventArgs e) => app.Dispatcher.BeginInvoke(ResizeToParent);
         SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
 
@@ -152,12 +165,17 @@ public static class VideoWorker
                         int vol = int.TryParse(parts[2], out int v) ? Math.Clamp(v, 0, 100) : 30;
                         media.IsMuted = !snd;
                         media.Volume = vol / 100.0;
+                        hevc?.SetAudio(snd, vol);
                         SettingsStore.Log($"Worker audio: muted={media.IsMuted}, volume={media.Volume:P0}.");
                         break;
 
                     case "SCALE" when parts.Length >= 2:
                         if (Enum.TryParse<WallpaperScaleMode>(parts[1], true, out var nextScale))
+                        {
+                            scaleMode = nextScale;
+                            hevc?.Resize(handle, scaleMode);
                             media.Stretch = WallpaperManager.ToWpfStretch(nextScale);
+                        }
                         break;
 
                     case "RESIZE":
@@ -179,9 +197,10 @@ public static class VideoWorker
         {
             if (!host.IsCurrent()) ResizeToParent();
             if (cts.IsCancellationRequested) return;
-            if (opened && media.Position != lastPosition)
+            var position = hevc?.Position ?? media.Position;
+            if (opened && position != lastPosition)
             {
-                lastPosition = media.Position;
+                lastPosition = position;
                 progress.Restart();
                 if (!playing)
                 {

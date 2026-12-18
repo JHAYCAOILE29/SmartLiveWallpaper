@@ -2,11 +2,12 @@
 
 SmartLiveWallpaper is a lightweight Windows desktop application that places an MP4 video behind the desktop icons and automatically switches to a static image when gaming or battery-saving mode is active.
 
-Version 1.0.1 fixes invisible video on newer Windows 11 desktops. The player now uses a layered window between Explorer's icons and static background when required. It sizes the wallpaper to the physical desktop and checks playback progress before reporting that the video is active. See the [changelog](CHANGELOG.md) for details.
+Version 1.0.1 fixes invisible video on newer Windows 11 desktops and routes HEVC/H.265 videos through the Windows Media Engine when Windows identifies the codec. It sizes the wallpaper to the physical desktop and checks playback progress before reporting that the video is active. See the [changelog](CHANGELOG.md) for details.
 
 ## Features
 
 - Play MP4 videos as desktop live wallpapers, with **Fill**, **Fit**, and **Stretch** scaling.
+- Use Windows Media Engine playback for HEVC/H.265 MP4 videos when the codec is identified by Windows.
 - Select a JPG, JPEG, or PNG static wallpaper, or capture a still frame from the selected video.
 - Enable or disable wallpaper audio and adjust volume from 0% to 100%.
 - Automatically pause live playback and use the static wallpaper while a supported game is running. Default game detection includes Dota 2, League of Legends, and Valorant; additional executable names can be configured in Settings.
@@ -88,7 +89,7 @@ For direct deployment, add `-EnableStartup` to enable sign-in startup or `-NoLau
 ## Known limitations
 
 - The application and installer target 64-bit Windows only.
-- Live wallpapers use MP4 video files; static images support JPG, JPEG, and PNG.
+- Live wallpapers use MP4 video files; static images support JPG, JPEG, and PNG. HEVC playback depends on Windows identifying the video codec and having the required system codec support.
 - Desktop video embedding depends on the Windows Explorer desktop shell and its WorkerW window behavior. Shell changes or third-party desktop customization software may affect playback.
 - Automatic game detection matches executable names. Games with different process names must be added in Settings.
 - Windows SmartScreen may warn because the installer is unsigned.
